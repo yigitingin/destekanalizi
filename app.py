@@ -1,6 +1,7 @@
 import io
 import json
 import re
+from difflib import SequenceMatcher
 
 import pandas as pd
 import numpy as np
@@ -31,8 +32,10 @@ YEAR_RE = re.compile(r"^(19|20)\d{2}$")
 GEO_NAME_FIX = {"Afyonkarahisar": "Afyon"}
 
 MANUAL_OVERRIDES = {
-    "NİŞANTAŞI Ü": "İSTANBUL NİŞANTAŞI ÜNİVERSİTESİ",
-    "BEYKENT Ü": "İSTANBUL BEYKENT ÜNİVERSİTESİ",
+    # Otomatik eşleştirme (token alt kümesi + bulanık eşleşme) çoğu isim farkını
+    # kendi kendine çözer. Bu sözlük yalnızca otomatik yöntemlerin de çözemediği,
+    # tamamen farklı/alakasız görünen özel durumlar için bir GÜVENCE katmanıdır.
+    # "KISA AD (BÜYÜK HARF)": "ÖĞRENCİ DOSYASINDAKİ TAM AD",
 }
 
 
@@ -53,6 +56,38 @@ def normalize(name):
     n = re.sub(r"[^A-Z0-9 ]", "", n)
     n = re.sub(r"\s+", " ", n).strip()
     return n
+
+
+def _token_subset_match(tokens, ogrenci_token_map):
+    """Destek dosyasındaki üniversite isminin (normalize edilmiş) kelime kümesi,
+    öğrenci dosyasındaki TEK bir üniversitenin kelime kümesinin alt kümesiyse
+    (örn. {'BEYKENT'} ⊆ {'ISTANBUL','BEYKENT'}) otomatik eşleştirir.
+    Birden fazla aday bulunursa (belirsiz durum) None döner — yanlış eşleşme riski
+    almamak için böyle durumlarda eşleştirme yapılmaz."""
+    if not tokens:
+        return None
+    candidates = [k for k, toks in ogrenci_token_map.items() if tokens.issubset(toks)]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _best_fuzzy_match(key, candidate_keys, threshold=0.86, margin=0.04):
+    """Son çare: isim benzerliğine (difflib) göre en iyi eşleşmeyi bulur.
+    Yalnızca benzerlik skoru yüksekse (threshold) VE en yakın ikinci adaydan
+    belirgin şekilde daha iyiyse (margin) kabul edilir; aksi halde eşleştirmez."""
+    if not key or not candidate_keys:
+        return None
+    scores = sorted(
+        ((SequenceMatcher(None, key, ck).ratio(), ck) for ck in candidate_keys),
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    best_ratio, best_key = scores[0]
+    second_ratio = scores[1][0] if len(scores) > 1 else 0.0
+    if best_ratio >= threshold and (best_ratio - second_ratio) >= margin:
+        return best_key
+    return None
 
 
 def load_destek(file, n_years=5):
@@ -151,40 +186,114 @@ def load_ogrenci(file):
 
 
 def merge_data(destek, ogrenci, used_years):
+    """Destek verisini öğrenci sayılarıyla eşleştirir. Üniversite isimleri yıllar içinde
+    değişebildiği (kısaltma farkı, yeniden adlandırma, yeni üniversite vb.) için çok
+    katmanlı bir eşleştirme stratejisi kullanılır; her satır için hangi yöntemin
+    kullanıldığı 'eslesme_yontemi' sütununda saklanır (şeffaflık için):
+
+      1) Tam eşleşme      : normalize edilmiş isimler birebir aynı.
+      2) Manuel liste      : MANUAL_OVERRIDES sözlüğünde tanımlı bilinen istisnalar.
+      3) Otomatik (alt küme): destek ismindeki kelimelerin TAMAMI, öğrenci dosyasındaki
+                              TEK bir üniversitenin isminde geçiyorsa otomatik eşleştirilir
+                              (örn. "BEYKENT Ü" -> "İSTANBUL BEYKENT ÜNİVERSİTESİ").
+                              Birden fazla aday varsa (belirsizlik) EŞLEŞTİRİLMEZ.
+      4) Bulanık eşleşme    : yukarıdakiler başarısız olursa, isim benzerliği (difflib)
+                              yüksek eşik değeri VE net bir aday farkıyla kullanılır.
+      5) Eşleşmedi         : hiçbiri tutmazsa NaN bırakılır ve arayüzde uyarı gösterilir.
+    """
     destek = destek.copy()
     ogrenci = ogrenci.copy()
 
     destek["key"] = destek["universite"].apply(normalize)
     ogrenci["key"] = ogrenci["univ"].apply(normalize)
 
-    merged = destek.merge(
-        ogrenci[["univ", "genel_toplam_t", "key"]],
-        on="key",
-        how="left",
-    )
+    # Aynı normalize isme sahip birden fazla öğrenci kaydı varsa ilkini kullan
+    # (aşırı nadir bir durum; merge sırasında satır çoğalmasını önler).
+    ogrenci_by_key = ogrenci.drop_duplicates(subset="key").set_index("key")
+    ogrenci_keys = [k for k in ogrenci_by_key.index if k]
+    ogrenci_token_map = {k: set(k.split()) for k in ogrenci_keys}
 
-    unmatched = merged[merged["genel_toplam_t"].isna()].index
+    values, methods, matched_keys = [], [], []
 
-    for idx in unmatched:
-        uni_upper = str(merged.loc[idx, "universite"]).strip().upper()
-        full = MANUAL_OVERRIDES.get(uni_upper)
-        if full:
-            m = ogrenci[ogrenci["univ"] == full]
-            if len(m):
-                merged.loc[idx, "genel_toplam_t"] = m["genel_toplam_t"].values[0]
+    for _, row in destek.iterrows():
+        key = row["key"]
+        uni_upper = str(row["universite"]).strip().upper()
+        value, method, m_key = np.nan, "Eşleşmedi", None
 
-    merged["ogrenci_sayisi"] = merged["genel_toplam_t"]
+        if key in ogrenci_by_key.index:
+            value = ogrenci_by_key.loc[key, "genel_toplam_t"]
+            method, m_key = "Tam eşleşme", key
+        else:
+            full = MANUAL_OVERRIDES.get(uni_upper)
+            full_key = normalize(full) if full else None
+            if full_key and full_key in ogrenci_by_key.index:
+                value = ogrenci_by_key.loc[full_key, "genel_toplam_t"]
+                method, m_key = "Manuel liste", full_key
+            else:
+                tokens = set(key.split()) if key else set()
+                cand = _token_subset_match(tokens, ogrenci_token_map)
+                if cand:
+                    value = ogrenci_by_key.loc[cand, "genel_toplam_t"]
+                    method, m_key = "Otomatik (isim benzerliği)", cand
+                else:
+                    fuzzy_key = _best_fuzzy_match(key, ogrenci_keys)
+                    if fuzzy_key:
+                        value = ogrenci_by_key.loc[fuzzy_key, "genel_toplam_t"]
+                        method, m_key = "Bulanık eşleşme", fuzzy_key
 
+        values.append(value)
+        methods.append(method)
+        matched_keys.append(m_key)
+
+    destek["genel_toplam_t"] = values
+    destek["eslesme_yontemi"] = methods
+    destek["_matched_key"] = matched_keys
+    destek["ogrenci_sayisi"] = destek["genel_toplam_t"]
+
+    # --- Konsolidasyon: aynı gerçek üniversite kaynak dosyada birden fazla farklı
+    # isimle (örn. "BEYKENT Ü" ve "İSTANBUL BEYKENT Ü") ayrı satırlar halinde
+    # geçebiliyor. Eşleşen (öğrenci verisiyle bağlantısı kurulmuş) satırları aynı
+    # öğrenci kaydına göre gruplayıp yıllık destek sayılarını TOPLARIZ; aksi halde
+    # aynı üniversitenin desteği iki ayrı satıra bölünüp "Toplam Destek" sıralaması
+    # yanlış çıkar. Eşleşmeyen satırlar kendi başlarına bırakılır (yanlışlıkla
+    # birleştirme riskine girilmez).
     year_str_cols = [str(y) for y in used_years]
-    merged["toplam"] = merged[year_str_cols].sum(axis=1)
 
-    merged["normalize_1000"] = np.where(
-        merged["ogrenci_sayisi"].fillna(0) > 0,
-        merged["toplam"] / merged["ogrenci_sayisi"] * 1000,
+    def _group_id(row):
+        if row["_matched_key"] is not None:
+            return f"matched::{row['_matched_key']}"
+        return f"unmatched::{row['universite']}::{row['sehir']}"
+
+    destek["_grup_id"] = destek.apply(_group_id, axis=1)
+
+    consolidated_names = {}  # grup_id -> birleştirilen isim listesi (raporlama için)
+    rows = []
+    for gid, grp in destek.groupby("_grup_id", sort=False):
+        if len(grp) > 1:
+            consolidated_names[gid] = grp["universite"].tolist()
+            # Görünen isim olarak en yüksek toplam desteğe sahip satırın adını kullan
+            grp_year_sums = grp[year_str_cols].sum(axis=1)
+            display_name = grp.loc[grp_year_sums.idxmax(), "universite"]
+        else:
+            display_name = grp.iloc[0]["universite"]
+
+        merged_row = grp.iloc[0].copy()
+        merged_row["universite"] = display_name
+        for c in year_str_cols:
+            merged_row[c] = grp[c].sum()
+        rows.append(merged_row)
+
+    result = pd.DataFrame(rows).drop(columns=["_grup_id"]).reset_index(drop=True)
+
+    result["toplam"] = result[year_str_cols].sum(axis=1)
+    result["normalize_1000"] = np.where(
+        result["ogrenci_sayisi"].fillna(0) > 0,
+        result["toplam"] / result["ogrenci_sayisi"] * 1000,
         np.nan,
     )
 
-    return merged.sort_values("toplam", ascending=False).reset_index(drop=True)
+    result.attrs["consolidated_names"] = consolidated_names
+    return result.sort_values("toplam", ascending=False).reset_index(drop=True)
 
 
 def iter_polygon_rings(geometry):
@@ -425,6 +534,7 @@ def create_excel(merged, used_years, il_totals, map_fig):
                 "Toplam (Formül)",
                 "Öğrenci Sayısı (Önlisans+Lisans)",
                 "Normalize (/1000 Öğrenci)",
+                "Öğrenci Eşleşme Yöntemi",
             ]
         )
         for j, h in enumerate(headers, 1):
@@ -436,6 +546,13 @@ def create_excel(merged, used_years, il_totals, map_fig):
         toplam_col = year_end_col + 1
         ogrenci_col = toplam_col + 1
         normalize_col = ogrenci_col + 1
+        method_col = normalize_col + 1
+
+        METHOD_FILLS = {
+            "Eşleşmedi": PatternFill("solid", fgColor="FFC7CE"),
+            "Bulanık eşleşme": PatternFill("solid", fgColor="FFEB9C"),
+            "Otomatik (isim benzerliği)": PatternFill("solid", fgColor="FFEB9C"),
+        }
 
         for i, row in merged.iterrows():
             r = i + 2
@@ -455,13 +572,19 @@ def create_excel(merged, used_years, il_totals, map_fig):
             tot_cell = f"{get_column_letter(toplam_col)}{r}"
             ws.cell(r, normalize_col, f'=IF(OR({ogr_cell}="",{ogr_cell}=0),"",{tot_cell}/{ogr_cell}*1000)')
 
+            method = row.get("eslesme_yontemi", "")
+            ws.cell(r, method_col, method)
+            fill = METHOD_FILLS.get(method)
+            if fill:
+                ws.cell(r, method_col).fill = fill
+
             _style_body_row(ws, r, len(headers))
 
         last_row = len(merged) + 1
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{last_row}"
 
-        widths = [42, 14] + [9] * n_years + [16, 24, 22]
+        widths = [42, 14] + [9] * n_years + [16, 24, 22, 24]
         _autosize(ws, widths)
 
         for r in range(2, last_row + 1):
@@ -647,6 +770,11 @@ def create_excel(merged, used_years, il_totals, map_fig):
             "Sekmeler:",
             "  • Ham_Veri: Üniversite bazında yıllık destek, öğrenci sayısı ve formülle hesaplanan normalize destek.",
             "    (Toplam sütununa veri çubuğu eklenmiştir; filtre/dondurulmuş satır aktiftir.)",
+            "    'Öğrenci Eşleşme Yöntemi' sütunu, destek verisindeki üniversite isminin öğrenci",
+            "    sayıları dosyasındaki hangi kayıtla nasıl eşleştirildiğini gösterir (Tam eşleşme /",
+            "    Manuel liste / Otomatik (isim benzerliği) / Bulanık eşleşme / Eşleşmedi). Sarı",
+            "    hücreler otomatik/bulanık eşleşmeyi, kırmızı hücreler eşleşme bulunamadığını gösterir",
+            "    — bu satırları kontrol etmeniz önerilir.",
             "  • Üni_Top15_Toplam: Toplam desteğe göre ilk 15 üniversite + bar grafik + toplam içindeki pay (%).",
             "  • Üni_Top15_Normalize: Bin öğrenciye düşen desteğe göre ilk 15 üniversite + bar grafik.",
             "  • İl_Listesi: Tüm illerin toplam destek sayısı (filtre aktif, veri çubuklu).",
@@ -765,6 +893,58 @@ try:
     with col4:
         matched = merged["ogrenci_sayisi"].notna().sum()
         st.metric("Öğrenci Verisi Eşleşen", f"{matched:,} / {len(merged):,}")
+
+    # Eşleştirme şeffaflık paneli — üniversite isimleri yıllar içinde değişebildiği için
+    # her yıl bu paneli kontrol etmek, otomatik eşleştirmenin doğru çalıştığını teyit eder.
+    method_counts = merged["eslesme_yontemi"].value_counts()
+    n_unmatched = int(method_counts.get("Eşleşmedi", 0))
+    n_uncertain = int(method_counts.get("Otomatik (isim benzerliği)", 0)) + int(
+        method_counts.get("Bulanık eşleşme", 0)
+    )
+    consolidated = merged.attrs.get("consolidated_names", {})
+
+    if n_unmatched > 0:
+        panel_fn, panel_icon = st.warning, "⚠️"
+    elif n_uncertain > 0 or consolidated:
+        panel_fn, panel_icon = st.info, "ℹ️"
+    else:
+        panel_fn, panel_icon = st.success, "✅"
+
+    with st.expander(
+        f"{panel_icon} Üniversite–öğrenci sayısı eşleştirme raporu "
+        f"({n_unmatched} eşleşmedi, {n_uncertain} otomatik/bulanık, "
+        f"{len(consolidated)} birleştirilen)",
+        expanded=(n_unmatched > 0),
+    ):
+        st.caption(
+            "Üniversite isimleri yıllar içinde değişebildiği (kısaltma farkı, yeniden "
+            "adlandırma vb.) için isimler önce birebir, sonra otomatik isim-benzerliği "
+            "yöntemleriyle eşleştirilir. Aşağıda bu sürecin özeti yer alır."
+        )
+        st.dataframe(
+            method_counts.rename_axis("Yöntem").reset_index(name="Üniversite Sayısı"),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        if consolidated:
+            st.markdown("**Aynı üniversite olarak birleştirilen kayıtlar:**")
+            for names in consolidated.values():
+                st.write("• " + "  ↔  ".join(names))
+
+        if n_unmatched > 0:
+            st.markdown("**Öğrenci sayısı verisiyle eşleşmeyen üniversiteler "
+                        "(normalize hesaplanamıyor):**")
+            unmatched_df = merged[merged["eslesme_yontemi"] == "Eşleşmedi"][
+                ["universite", "sehir"]
+            ].reset_index(drop=True)
+            st.dataframe(unmatched_df, use_container_width=True, hide_index=True)
+            st.caption(
+                "Bu üniversiteler için öğrenci sayıları dosyasında ismi kontrol edin; "
+                "gerekirse app.py içindeki MANUAL_OVERRIDES sözlüğüne "
+                "'DESTEK DOSYASINDAKİ İSİM': 'ÖĞRENCİ DOSYASINDAKİ TAM İSİM' şeklinde "
+                "ekleyebilirsiniz."
+            )
 
     st.divider()
 
