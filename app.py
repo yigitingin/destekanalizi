@@ -215,9 +215,9 @@ def build_map(merged, geo_file, used_years):
     cmap = plt.cm.YlOrRd
     norm = mcolors.Normalize(vmin=0, vmax=vmax)
 
-    # Etiketlenecek iller: en yüksek destekli ilk 8 il
+    # Etiketlenecek iller: en yüksek destekli ilk 15 il
     top_labels = set(
-        il.sort_values("toplam", ascending=False).head(8)["sehir_geo"].tolist()
+        il.sort_values("toplam", ascending=False).head(15)["sehir_geo"].tolist()
     )
 
     fig, ax = plt.subplots(figsize=(12, 6.5))
@@ -253,12 +253,12 @@ def build_map(merged, geo_file, used_years):
             ax.annotate(
                 f"{name}\n{int(value):,}",
                 (cx, cy),
-                fontsize=7.5,
+                fontsize=6.8,
                 fontweight="bold",
                 color="#1a1a1a",
                 ha="center",
                 va="center",
-                bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.65),
+                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7),
             )
 
     if all_x and all_y:
@@ -651,7 +651,7 @@ def create_excel(merged, used_years, il_totals, map_fig):
             "  • Üni_Top15_Normalize: Bin öğrenciye düşen desteğe göre ilk 15 üniversite + bar grafik.",
             "  • İl_Listesi: Tüm illerin toplam destek sayısı (filtre aktif, veri çubuklu).",
             "  • İl_Top15: İllere göre ilk 15 il + bar grafik.",
-            "  • Türkiye_Haritası: İllere göre destek yoğunluk haritası (ilk 8 il etiketlenmiştir).",
+            "  • Türkiye_Haritası: İllere göre destek yoğunluk haritası (ilk 15 il etiketlenmiştir).",
             "",
             "İlk üç sıradaki üniversite/il satırları altın renkle vurgulanmıştır.",
             "Tüm Top-15 sayfalarındaki bar grafikler, sayfa içindeki tablo verisinden üretilmiştir; ",
@@ -904,7 +904,7 @@ try:
     )
 
     st.subheader("🗺️ Türkiye destek yoğunluk haritası")
-    st.caption("En yüksek destekli ilk 8 il, harita üzerinde adı ve destek sayısıyla etiketlenmiştir.")
+    st.caption("En yüksek destekli ilk 15 il, harita üzerinde adı ve destek sayısıyla etiketlenmiştir.")
     st.pyplot(map_fig, use_container_width=True)
 
     # Ham veri
